@@ -1,0 +1,573 @@
+import express from "express";
+import cors from "cors";
+import { createServer } from "node:http";
+import { Server } from "socket.io";
+import { randomUUID } from "node:crypto";
+import { load, save } from "./store.js";
+
+const app = express();
+const httpServer = createServer(app);
+const io = new Server(httpServer, { cors: { origin: "*" } });
+
+app.use(cors());
+app.use(express.json({ limit: "1mb" }));
+
+const db = load();
+db.devices ||= [];
+db.events ||= [];
+db.rules ||= [];
+db.incidents ||= [];
+db.processedIds ||= [];
+db.deviceQueues ||= {};
+
+const PORT = Number(process.env.PORT || 4000);
+const OFFLINE_TIMEOUT = Number(process.env.OFFLINE_TIMEOUT_MS || 90000);
+const MAX_EVENTS = 1000;
+const MAX_PROCESSED_IDS = 50000;
+const MAX_BUFFERED_EVENTS = 10000;
+
+const now = () => new Date().toISOString();
+const emit = (type, data) => io.emit(type, data);
+const persist = () => save(db);
+
+function notify(type, title, message, extra = {}) {
+  const notification = {
+    id: randomUUID(),
+    type,
+    title,
+    message,
+    createdAt: now(),
+    ...extra
+  };
+  emit("notification:new", notification);
+  return notification;
+}
+
+function validateEvent(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body))
+    return "Invalid request body";
+  if (!body.deviceId || !body.type || !body.timestamp)
+    return "deviceId, type and timestamp are required";
+  if (!body.payload || typeof body.payload !== "object" || Array.isArray(body.payload))
+    return "payload must be an object";
+  if (!Number.isFinite(Date.parse(body.timestamp)))
+    return "Invalid event timestamp";
+  if (String(body.type).length > 100)
+    return "Event type is too long";
+  if (body.id !== undefined && (typeof body.id !== "string" || !body.id.trim()))
+    return "Event id must be a non-empty string";
+  return null;
+}
+
+function incidentFor(rule, event, message) {
+  const existing = db.incidents.find(i =>
+    i.ruleId === rule.id &&
+    i.deviceId === event.deviceId &&
+    i.status !== "RESOLVED"
+  );
+
+  if (existing) {
+    existing.lastTriggeredAt = now();
+    existing.occurrences = (existing.occurrences || 1) + 1;
+    existing.eventIds = [...new Set([...(existing.eventIds || []), event.id])];
+    emit("incident:updated", existing);
+    return existing;
+  }
+
+  const incident = {
+    id: "INC-" + randomUUID().slice(0, 8).toUpperCase(),
+    ruleId: rule.id,
+    ruleName: rule.name,
+    deviceId: event.deviceId,
+    title: message,
+    severity: "HIGH",
+    status: "OPEN",
+    createdAt: now(),
+    lastTriggeredAt: now(),
+    occurrences: 1,
+    eventIds: [event.id]
+  };
+
+  db.incidents.unshift(incident);
+  emit("incident:new", incident);
+  notify("incident:new", "New incident", incident.title, {
+    deviceId: incident.deviceId,
+    incidentId: incident.id
+  });
+  return incident;
+}
+
+function createOfflineIncident(device) {
+  const existing = db.incidents.find(i =>
+    i.deviceId === device.id &&
+    i.type === "DEVICE_OFFLINE" &&
+    i.status !== "RESOLVED"
+  );
+  if (existing) return null;
+
+  const incident = {
+    id: "INC-" + randomUUID().slice(0, 8).toUpperCase(),
+    ruleId: "SYSTEM-OFFLINE",
+    ruleName: "Device offline detection",
+    type: "DEVICE_OFFLINE",
+    deviceId: device.id,
+    title: `${device.name} is offline`,
+    severity: "HIGH",
+    status: "OPEN",
+    createdAt: now(),
+    lastTriggeredAt: now(),
+    occurrences: 1,
+    eventIds: []
+  };
+  db.incidents.unshift(incident);
+  return incident;
+}
+
+function resolveOfflineIncident(device) {
+  const resolved = [];
+  for (const incident of db.incidents) {
+    if (
+      incident.deviceId === device.id &&
+      incident.type === "DEVICE_OFFLINE" &&
+      incident.status !== "RESOLVED"
+    ) {
+      incident.status = "RESOLVED";
+      incident.updatedAt = now();
+      incident.resolvedAt = now();
+      resolved.push(incident);
+    }
+  }
+  return resolved;
+}
+
+function evaluate(event) {
+  for (const rule of db.rules.filter(r => r.enabled)) {
+    let match = false;
+
+    if (rule.type === "temperature" && event.type === "temperature") {
+      const value = Number(event.payload?.value);
+      const threshold = Number(rule.threshold);
+      if (Number.isFinite(value) && Number.isFinite(threshold)) {
+        if (rule.operator === ">") match = value > threshold;
+        else if (rule.operator === "<") match = value < threshold;
+        else if (rule.operator === ">=") match = value >= threshold;
+        else if (rule.operator === "<=") match = value <= threshold;
+        else if (rule.operator === "===") match = value === threshold;
+      }
+    }
+    if (rule.type === "device_error" && event.type === "device_error") match = true;
+    if (rule.type === "event_type" && event.type === String(rule.threshold)) match = true;
+
+    if (match) {
+      incidentFor(rule, event, `${rule.name}: ${event.type} from ${event.deviceId}`);
+    }
+  }
+}
+
+function ingestEvent(body) {
+  const validationError = validateEvent(body);
+  if (validationError) return { status: 400, body: { error: validationError } };
+
+  const device = db.devices.find(d => d.id === String(body.deviceId));
+  if (!device) return { status: 404, body: { error: "Unknown device. Register it first." } };
+
+  const id = String(body.id || randomUUID());
+  if (db.processedIds.includes(id)) {
+    return { status: 200, body: { accepted: true, duplicate: true, eventId: id } };
+  }
+
+  // Snapshot in-memory state so a failed write does not leave a partially committed event.
+  const snapshot = JSON.stringify(db);
+  try {
+    const eventTime = Date.parse(body.timestamp);
+    const event = {
+      id,
+      deviceId: device.id,
+      type: String(body.type),
+      timestamp: new Date(eventTime).toISOString(),
+      receivedAt: now(),
+      payload: body.payload
+    };
+
+    const previousEventTime = Date.parse(
+      device.lastEventTimestamp || "1970-01-01T00:00:00.000Z"
+    );
+    const isLatestEvent = eventTime >= previousEventTime;
+
+    device.lastSeen = event.receivedAt;
+    if (isLatestEvent) {
+      const wasOffline = device.status === "OFFLINE";
+      device.lastEventTimestamp = event.timestamp;
+      device.status = "ONLINE";
+
+      if (wasOffline) {
+        const resolved = resolveOfflineIncident(device);
+        for (const incident of resolved) emit("incident:updated", incident);
+      }
+    }
+
+    db.processedIds.push(id);
+    if (db.processedIds.length > MAX_PROCESSED_IDS)
+      db.processedIds = db.processedIds.slice(-MAX_PROCESSED_IDS);
+
+    db.events.unshift(event);
+    db.events = db.events.slice(0, MAX_EVENTS);
+    evaluate(event);
+
+    persist();
+
+    emit("event:new", event);
+    emit("device:updated", device);
+    if (isLatestEvent && device.status === "ONLINE") {
+      emit("device:online", device);
+    }
+
+    return {
+      status: 201,
+      body: { accepted: true, duplicate: false, outOfOrder: !isLatestEvent, eventId: id }
+    };
+  } catch (error) {
+    const restored = JSON.parse(snapshot);
+    for (const key of Object.keys(db)) delete db[key];
+    Object.assign(db, restored);
+    throw error;
+  }
+}
+
+function cleanDeviceStatus() {
+  const changedDevices = [];
+  const newIncidents = [];
+  const resolvedIncidents = [];
+
+  for (const device of db.devices) {
+    const lastSeen = Date.parse(device.lastSeen || "");
+    const stale = !Number.isFinite(lastSeen) || Date.now() - lastSeen > OFFLINE_TIMEOUT;
+    const nextStatus = stale ? "OFFLINE" : "ONLINE";
+    if (device.status === nextStatus) continue;
+
+    device.status = nextStatus;
+    changedDevices.push(device);
+
+    if (stale) {
+      const incident = createOfflineIncident(device);
+      if (incident) newIncidents.push(incident);
+    } else {
+      resolvedIncidents.push(...resolveOfflineIncident(device));
+    }
+  }
+
+  if (!changedDevices.length) return;
+
+  try {
+    persist();
+  } catch (error) {
+    console.error("Could not persist device status changes:", error);
+    // Do not broadcast a state change that was not saved.
+    for (const device of changedDevices) {
+      device.status = device.status === "OFFLINE" ? "ONLINE" : "OFFLINE";
+    }
+    return;
+  }
+
+  for (const device of changedDevices) {
+    emit("device:updated", device);
+    if (device.status === "OFFLINE") {
+      emit("device:offline", device);
+      notify("device:offline", "Device offline",
+        `${device.name} (${device.id}) is not responding.`, { deviceId: device.id });
+    } else {
+      emit("device:online", device);
+      notify("device:online", "Device reconnected",
+        `${device.name} (${device.id}) is back online.`, { deviceId: device.id });
+    }
+  }
+  for (const incident of newIncidents) {
+    emit("incident:new", incident);
+    notify("incident:new", "New offline incident", incident.title, {
+      deviceId: incident.deviceId, incidentId: incident.id
+    });
+  }
+  for (const incident of resolvedIncidents) emit("incident:updated", incident);
+}
+
+const offlineTimer = setInterval(cleanDeviceStatus, 5000);
+offlineTimer.unref?.();
+
+app.get("/api/health", (_req, res) => {
+  res.json({
+    status: "ok",
+    timestamp: now(),
+    uptime: process.uptime(),
+    devices: db.devices.length,
+    events: db.events.length,
+    incidents: db.incidents.length,
+    bufferedEvents: Object.values(db.deviceQueues).reduce((n, q) => n + q.length, 0)
+  });
+});
+
+app.get("/api/dashboard", (_req, res) => {
+  res.json({
+    devices: db.devices,
+    events: db.events.slice(0, 100),
+    incidents: db.incidents,
+    rules: db.rules,
+    stats: {
+      totalDevices: db.devices.length,
+      online: db.devices.filter(d => d.status === "ONLINE").length,
+      offline: db.devices.filter(d => d.status === "OFFLINE").length,
+      openIncidents: db.incidents.filter(i => i.status !== "RESOLVED").length,
+      eventsToday: db.events.filter(e =>
+        new Date(e.receivedAt).toDateString() === new Date().toDateString()
+      ).length
+    }
+  });
+});
+
+app.post("/api/devices", (req, res) => {
+  const { id, name, location } = req.body || {};
+  if (
+    typeof id !== "string" || !id.trim() ||
+    typeof name !== "string" || !name.trim() ||
+    typeof location !== "string" || !location.trim()
+  ) return res.status(400).json({ error: "Valid id, name and location are required" });
+
+  if (db.devices.some(d => d.id === id.trim()))
+    return res.status(409).json({ error: "Device ID already exists" });
+
+  const device = {
+    id: id.trim(), name: name.trim(), location: location.trim(),
+    lastSeen: now(), lastEventTimestamp: null, status: "ONLINE"
+  };
+  db.devices.push(device);
+  try { persist(); } catch (error) {
+    db.devices.pop();
+    return res.status(500).json({ error: "Could not save device" });
+  }
+  emit("device:updated", device);
+  res.status(201).json(device);
+});
+
+app.post("/api/events", (req, res) => {
+  try {
+    const result = ingestEvent(req.body);
+    res.status(result.status).json(result.body);
+  } catch (error) {
+    console.error("Event processing failed:", error);
+    res.status(500).json({ error: "Event processing failed; retry using the same event ID." });
+  }
+});
+
+app.post("/api/rules", (req, res) => {
+  const { name, type, operator, threshold } = req.body || {};
+  const allowedTypes = ["temperature", "device_error", "event_type"];
+  if (typeof name !== "string" || !name.trim() ||
+      !allowedTypes.includes(type) || threshold === undefined || threshold === "")
+    return res.status(400).json({ error: "Valid name, type and threshold are required" });
+
+  const rule = {
+    id: "RULE-" + randomUUID().slice(0, 8).toUpperCase(),
+    name: name.trim(), type, operator: operator || ">", threshold, enabled: true
+  };
+  db.rules.push(rule);
+  try { persist(); } catch (error) {
+    db.rules.pop();
+    return res.status(500).json({ error: "Could not save rule" });
+  }
+  emit("rules:updated", db.rules);
+  res.status(201).json(rule);
+});
+
+app.patch("/api/rules/:id", (req, res) => {
+  const rule = db.rules.find(r => r.id === req.params.id);
+  if (!rule) return res.status(404).json({ error: "Rule not found" });
+  if (typeof req.body.enabled !== "boolean")
+    return res.status(400).json({ error: "enabled must be a boolean" });
+
+  const old = rule.enabled;
+  rule.enabled = req.body.enabled;
+  try { persist(); } catch (error) {
+    rule.enabled = old;
+    return res.status(500).json({ error: "Could not save rule" });
+  }
+  emit("rules:updated", db.rules);
+  res.json(rule);
+});
+
+app.patch("/api/incidents/:id", (req, res) => {
+  const incident = db.incidents.find(i => i.id === req.params.id);
+  if (!incident) return res.status(404).json({ error: "Incident not found" });
+  const allowed = ["OPEN", "ACKNOWLEDGED", "RESOLVED"];
+  if (!allowed.includes(req.body.status))
+    return res.status(400).json({ error: "Invalid incident status" });
+
+  const old = { status: incident.status, updatedAt: incident.updatedAt };
+  incident.status = req.body.status;
+  incident.updatedAt = now();
+  if (incident.status === "RESOLVED") incident.resolvedAt = now();
+  try { persist(); } catch (error) {
+    Object.assign(incident, old);
+    return res.status(500).json({ error: "Could not save incident status" });
+  }
+  emit("incident:updated", incident);
+  res.json(incident);
+});
+
+app.post("/api/simulator/event", (req, res) => {
+  const { deviceId, type = "temperature", value = 25 } = req.body || {};
+  const event = {
+    id: randomUUID(), deviceId, type, timestamp: now(),
+    payload: type === "temperature"
+      ? { value: Number(value), unit: "C" }
+      : { message: "Simulated device error" }
+  };
+  try {
+    const result = ingestEvent(event);
+    res.status(result.status).json({ ...result.body, event });
+  } catch (error) {
+    console.error("Simulator failed:", error);
+    res.status(500).json({ error: "Simulator event processing failed" });
+  }
+});
+
+app.post("/api/simulator/offline/:id", (req, res) => {
+  const device = db.devices.find(d => d.id === req.params.id);
+  if (!device) return res.status(404).json({ error: "Device not found" });
+
+  const old = { status: device.status, lastSeen: device.lastSeen };
+  device.lastSeen = new Date(Date.now() - OFFLINE_TIMEOUT - 1000).toISOString();
+  device.status = "OFFLINE";
+  const incident = createOfflineIncident(device);
+
+  try { persist(); } catch (error) {
+    Object.assign(device, old);
+    if (incident) db.incidents = db.incidents.filter(i => i.id !== incident.id);
+    return res.status(500).json({ error: "Could not save offline status" });
+  }
+
+  emit("device:updated", device);
+  emit("device:offline", device);
+  notify("device:offline", "Device offline",
+    `${device.name} (${device.id}) was manually disconnected.`, { deviceId: device.id });
+  if (incident) {
+    emit("incident:new", incident);
+    notify("incident:new", "New offline incident", incident.title, {
+      deviceId: device.id, incidentId: incident.id
+    });
+  }
+  res.json(device);
+});
+
+app.post("/api/simulator/buffer/:id", (req, res) => {
+  const device = db.devices.find(d => d.id === req.params.id);
+  if (!device) return res.status(404).json({ error: "Device not found" });
+
+  const { type = "temperature", value = 25 } = req.body || {};
+  if (typeof type !== "string" || !type.trim() ||
+      (type === "temperature" && !Number.isFinite(Number(value))))
+    return res.status(400).json({ error: "Invalid buffered event" });
+
+  const queue = db.deviceQueues[device.id] ||= [];
+  if (queue.length >= MAX_BUFFERED_EVENTS)
+    return res.status(429).json({ error: "Device event buffer is full" });
+
+  const event = {
+    id: randomUUID(), deviceId: device.id, type,
+    timestamp: now(),
+    payload: type === "temperature"
+      ? { value: Number(value), unit: "C" }
+      : { message: "Buffered device error" }
+  };
+
+  queue.push(event);
+  try { persist(); } catch (error) {
+    queue.pop();
+    return res.status(500).json({ error: "Could not persist buffered event" });
+  }
+
+  emit("buffer:updated", { deviceId: device.id, bufferedCount: queue.length });
+  res.status(201).json({ buffered: true, deviceId: device.id, bufferedCount: queue.length, event });
+});
+
+app.post("/api/simulator/replay/:id", (req, res) => {
+  const device = db.devices.find(d => d.id === req.params.id);
+  if (!device) return res.status(404).json({ error: "Device not found" });
+
+  const queue = db.deviceQueues[device.id] ||= [];
+  let replayed = 0;
+  let failed = null;
+
+  // Process strictly from the head; stop at first failure to preserve order.
+  while (queue.length) {
+    const event = queue[0];
+    try {
+      const result = ingestEvent(event);
+      if (result.status !== 201 && result.status !== 200) {
+        failed = result.body?.error || "Replay rejected";
+        break;
+      }
+
+      // Ingestion is persisted first. Queue removal is then persisted separately.
+      queue.shift();
+      try {
+        persist();
+      } catch (error) {
+        // Restore the item at the head. A retry is safe because event IDs are idempotent.
+        queue.unshift(event);
+        failed = `Could not save queue update: ${error.message}`;
+        break;
+      }
+      replayed++;
+    } catch (error) {
+      failed = error.message;
+      break;
+    }
+  }
+
+  emit("buffer:updated", { deviceId: device.id, bufferedCount: queue.length });
+  res.json({ replayed, remaining: queue.length, failed });
+});
+
+app.get("/api/events/:id", (req, res) => {
+  res.json(db.events.filter(e => e.id === req.params.id || e.deviceId === req.params.id));
+});
+
+app.get("/api/devices/:id/buffer", (req, res) => {
+  const device = db.devices.find(d => d.id === req.params.id);
+  if (!device) return res.status(404).json({ error: "Device not found" });
+  const events = db.deviceQueues[device.id] || [];
+  res.json({ deviceId: device.id, bufferedCount: events.length, events });
+});
+
+app.use((err, req, res, next) => {
+  console.error("API Error:", err);
+  if (res.headersSent) return next(err);
+  res.status(err.status || 500).json({
+    error: err.status === 413 ? "Request payload too large" : "Internal server error"
+  });
+});
+
+httpServer.listen(PORT, () => {
+  console.log(`OpsPulse API running at http://127.0.0.1:${PORT}`);
+  console.log(`Offline timeout: ${OFFLINE_TIMEOUT}ms`);
+});
+
+let shuttingDown = false;
+function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`${signal} received. Shutting down...`);
+  clearInterval(offlineTimer);
+  try { persist(); } catch (error) {
+    console.error("Final persistence failed:", error);
+    process.exitCode = 1;
+  }
+  httpServer.close(() => {
+    io.close(() => process.exit(process.exitCode || 0));
+  });
+  setTimeout(() => {
+    console.error("Shutdown timeout. Forcing exit.");
+    process.exit(1);
+  }, 10000).unref();
+}
+process.on("SIGINT", () => shutdown("SIGINT"));
+process.on("SIGTERM", () => shutdown("SIGTERM"));
