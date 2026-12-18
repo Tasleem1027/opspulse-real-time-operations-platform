@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from "react";
 import { io } from "socket.io-client";
 
-const API = "/api";
-
+const API_BASE = (import.meta.env.VITE_API_URL || "").replace(/\/$/, "");
+const API = `${API_BASE}/api`;
 async function request(path, options = {}) {
   const response = await fetch(API + path, {
     headers: { "Content-Type": "application/json" },
@@ -44,7 +44,7 @@ export default function App() {
 
   useEffect(() => {
     refresh();
-    const socket = io();
+  const socket = io(API_BASE || undefined);
     socket.on("event:new", refresh);
     socket.on("device:updated", refresh);
     socket.on("incident:new", refresh);
@@ -266,7 +266,7 @@ export default function App() {
           <div className="infoBox"><strong>Try this test:</strong> Set DEV-001 offline, buffer a few events, then send a fresh event to reconnect it. Replay the queue and check that the events appear in Live Events.</div>
         </section>}
 
-        <footer>OpsPulse · Appscrip FDE assignment prototype <span>API <a href="http://127.0.0.1:4000/api/health" target="_blank" rel="noreferrer">health check ↗</a></span></footer>
+        <footer>OpsPulse · Appscrip FDE assignment prototype <span>API <a href={`${API}/health`} target="_blank" rel="noreferrer">health check ↗</a></span></footer>
       </main>
     </div>
   );
